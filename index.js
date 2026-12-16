@@ -46,6 +46,13 @@ app.get("/services", async (req, res) => {
    res.send(result);
 });
 
+app.delete("/services/:id", async (req, res) => {
+  const id = req.params.id;
+  const query = { _id: new ObjectId(id) };
+  const result = await services.deleteOne(query);
+  res.send(result);
+});
+
 
 
 app.get("/", (req, res) => {
@@ -55,3 +62,8 @@ app.get("/", (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server is running on at ${PORT}`);
 });
+
+
+
+
+export default app;
