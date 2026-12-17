@@ -1,69 +1,62 @@
 import express from "express";
 import cors from "cors";
-import { MongoClient } from "mongodb";
-import dotenv from "dotenv";
 
-dotenv.config();
+import "./src/env.js";
+import { ensureIndexes } from "./src/db.js";
+import { errorHandler } from "./src/errors.js";
+import adminRoutes from "./src/routes/admin.js";
+import bookingRoutes from "./src/routes/bookings.js";
+import serviceRoutes from "./src/routes/services.js";
+import stripeRoutes, { stripeWebhook } from "./src/routes/stripe.js";
+import uploadRoutes from "./src/routes/uploads.js";
+import userRoutes from "./src/routes/users.js";
 
 const app = express();
-const PORT = process.env.PORT || 8000;
-
-//middleware
-app.use(express.json());
-app.use(cors());
-
-const client = new MongoClient(
-  `mongodb://${process.env.MONGODB_USER}:${process.env.MONGODB_PASSWORD}@ac-s9czkmo-shard-00-00.fpfogru.mongodb.net:27017,ac-s9czkmo-shard-00-01.fpfogru.mongodb.net:27017,ac-s9czkmo-shard-00-02.fpfogru.mongodb.net:27017/?ssl=true&replicaSet=atlas-gsxkv2-shard-0&authSource=admin`,
+const PORT = Number(process.env.PORT || 8000);
+const allowedOrigins = new Set(
+  [
+    process.env.CLIENT_URL,
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+  ].filter(Boolean)
 );
 
-export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.dir(err);
-  }
+app.disable("x-powered-by");
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      callback(null, !origin || allowedOrigins.has(origin));
+    },
+    credentials: true,
+  })
+);
+
+// Stripe needs the raw request body for signature verification.
+app.post("/stripe/webhook", express.raw({ type: "application/json" }), stripeWebhook);
+app.use(express.json({ limit: "1mb" }));
+
+app.get("/", (_req, res) => res.json({ name: "WedPlan API", status: "ok" }));
+app.get("/health", (_req, res) => res.json({ status: "ok" }));
+
+app.use("/services", serviceRoutes);
+app.use("/bookings", bookingRoutes);
+app.use("/admin", adminRoutes);
+app.use("/uploads", uploadRoutes);
+app.use("/users", userRoutes);
+app.use("/stripe", stripeRoutes);
+
+app.use((_req, res) => {
+  res.status(404).json({
+    error: { code: "NOT_FOUND", message: "The requested endpoint was not found." },
+  });
+});
+app.use(errorHandler);
+
+await ensureIndexes().catch((error) => {
+  console.error("Index setup failed:", error);
+});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => console.log(`WedPlan API listening on ${PORT}`));
 }
-
-const connectedClient = await connectToMongoDB();
-
-const database = connectedClient.db("weddingPlan");
-const users = database.collection("user");
-const services = database.collection("services");
-
-app.get("/users", async (req, res) => {
-   const cursor = users.find({});
-   const result = await cursor.toArray();
-   res.send(result);
-});
-
-
-
-app.get("/services", async (req, res) => {
-   const cursor = services.find({});
-   const result = await cursor.toArray();
-   res.send(result);
-});
-
-app.delete("/services/:id", async (req, res) => {
-  const id = req.params.id;
-  const query = { _id: new ObjectId(id) };
-  const result = await services.deleteOne(query);
-  res.send(result);
-});
-
-
-
-app.get("/", (req, res) => {
-  res.send("Hello, World!");
-});
-
-app.listen(PORT, () => {
-  console.log(`Server is running on at ${PORT}`);
-});
-
-
-
 
 export default app;
