@@ -18,8 +18,10 @@ let jwks = null;
 function getJwks() {
   if (!jwks) {
     jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
+    // console.log("JWKS URL:", `${authUrl}/api/auth/jwks`);
   }
   return jwks;
+  
 }
 
 function findUserQuery(userId) {
@@ -33,6 +35,7 @@ export async function verifyJWT(req, _res, next) {
   try {
     const header = req.headers.authorization || "";
     const [scheme, token] = header.split(" ");
+    console.log("JWT token:", token);
     if (scheme !== "Bearer" || !token) {
       throw new HttpError(401, "Authentication token is required.", "UNAUTHORIZED");
     }
