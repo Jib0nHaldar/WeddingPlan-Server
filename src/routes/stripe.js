@@ -14,6 +14,13 @@ import {
 const router = Router();
 const clientUrl = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
 const PREMIUM_MONTHLY_PRICE = 29;
+const ACTIVE_SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due"]);
+const INACTIVE_SUBSCRIPTION_STATUSES = new Set([
+  "canceled",
+  "unpaid",
+  "incomplete_expired",
+  "paused",
+]);
 
 let stripeInstance = null;
 function getStripe() {
@@ -27,12 +34,40 @@ function toObjectId(value) {
   return ObjectId.isValid(value) ? new ObjectId(value) : null;
 }
 
+function idOf(value) {
+  if (typeof value === "string") return value;
+  return typeof value?.id === "string" ? value.id : null;
+}
+
 function periodEndOf(subscription) {
   const seconds =
     subscription?.current_period_end ??
     subscription?.items?.data?.[0]?.current_period_end ??
     null;
   return typeof seconds === "number" ? new Date(seconds * 1000) : null;
+}
+
+function subscriptionAllowsPremium(subscription) {
+  return ACTIVE_SUBSCRIPTION_STATUSES.has(subscription?.status);
+}
+
+// Stripe API versions before and after 2025-03-31 expose the invoice's
+// subscription in different locations.
+function subscriptionIdFromInvoice(invoice) {
+  return (
+    idOf(invoice?.subscription) ??
+    idOf(invoice?.parent?.subscription_details?.subscription) ??
+    idOf(invoice?.subscription_details?.subscription)
+  );
+}
+
+function metadataFromInvoice(invoice) {
+  return (
+    invoice?.parent?.subscription_details?.metadata ||
+    invoice?.subscription_details?.metadata ||
+    invoice?.metadata ||
+    {}
+  );
 }
 
 router.get("/status", verifyJWT, requireRole("vendor"), asyncHandler(async (req, res) => {
@@ -118,16 +153,45 @@ router.post("/checkout", verifyJWT, requireRole("vendor"), asyncHandler(async (r
   res.json({ url });
 }));
 
-async function resolveVendorId(db, subscription) {
-  const fromMetadata = subscription?.metadata?.vendorId;
+async function resolveVendorId(db, subscription, fallbackMetadata = {}) {
+  const metadata = subscription?.metadata || fallbackMetadata || {};
+  const fromMetadata = metadata.vendorId;
   if (typeof fromMetadata === "string" && ObjectId.isValid(fromMetadata)) {
     return fromMetadata;
   }
 
-  const transaction = subscription?.id
-    ? await db.collection("transactions").findOne({ stripeSubscriptionId: subscription.id })
-    : null;
-  return typeof transaction?.vendorId === "string" ? transaction.vendorId : null;
+  const subscriptionId = idOf(subscription?.id) || idOf(subscription);
+  if (!subscriptionId) return null;
+
+  const transaction = await db
+    .collection("transactions")
+    .findOne({ stripeSubscriptionId: subscriptionId });
+  if (
+    typeof transaction?.vendorId === "string" &&
+    ObjectId.isValid(transaction.vendorId)
+  ) {
+    return transaction.vendorId;
+  }
+
+  const user = await db.collection("user").findOne(
+    { stripeSubscriptionId: subscriptionId },
+    { projection: { _id: 1 } }
+  );
+  return user?._id ? String(user._id) : null;
+}
+
+async function activateVendorPremium(db, vendorId, subscription, customerId) {
+  const objectId = toObjectId(vendorId);
+  if (!objectId) return;
+  const expiresAt = periodEndOf(subscription);
+  if (!expiresAt) {
+    throw new Error("Stripe subscription is missing its current period end.");
+  }
+  await setUserPlan(db, objectId, "premium", {
+    subscriptionExpiresAt: expiresAt,
+    ...(idOf(subscription?.id) ? { stripeSubscriptionId: idOf(subscription.id) } : {}),
+    ...(customerId ? { stripeCustomerId: customerId } : {}),
+  });
 }
 
 async function downgradeVendor(db, vendorId) {
@@ -135,6 +199,56 @@ async function downgradeVendor(db, vendorId) {
   if (!objectId) return;
   await setUserPlan(db, objectId, "free", { subscriptionExpiresAt: null });
   await enforceFreePlanLimit(db, vendorId);
+}
+
+async function processCheckoutSession(db, stripe, session) {
+  const vendorId = session.metadata?.vendorId || session.client_reference_id;
+  const subscriptionId = idOf(session.subscription);
+  if (!vendorId || !ObjectId.isValid(vendorId) || !subscriptionId) return;
+
+  const subscription =
+    typeof session.subscription === "object" && session.subscription !== null
+      ? session.subscription
+      : await stripe.subscriptions.retrieve(subscriptionId);
+  const customerId = idOf(session.customer) || idOf(subscription?.customer);
+  const amount =
+    typeof session.amount_total === "number"
+      ? Math.round(session.amount_total) / 100
+      : PREMIUM_MONTHLY_PRICE;
+
+  // Store the mapping on first receipt so invoice events arriving before this
+  // event can still be tied back to the vendor.
+  await db.collection("transactions").updateOne(
+    { stripeSessionId: session.id },
+    {
+      $set: {
+        vendorId,
+        plan: "premium",
+        amount,
+        currency: (session.currency || "usd").toLowerCase(),
+        stripeSubscriptionId: subscriptionId,
+        stripeCustomerId: customerId,
+        updatedAt: new Date(),
+      },
+      $setOnInsert: {
+        stripeSessionId: session.id,
+        status: "pending",
+        createdAt: new Date(),
+      },
+    },
+    { upsert: true }
+  );
+
+  const paymentConfirmed = session.payment_status !== "unpaid";
+  if (!paymentConfirmed || !subscriptionAllowsPremium(subscription)) {
+    return;
+  }
+
+  await db.collection("transactions").updateOne(
+    { stripeSessionId: session.id, status: { $ne: "cancelled" } },
+    { $set: { status: "paid", updatedAt: new Date() } }
+  );
+  await activateVendorPremium(db, vendorId, subscription, customerId);
 }
 
 export async function stripeWebhook(req, res) {
@@ -162,102 +276,53 @@ export async function stripeWebhook(req, res) {
   try {
     const db = await getDb();
 
-    if (event.type === "checkout.session.completed") {
+    if (
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded"
+    ) {
+      await processCheckoutSession(db, stripe, event.data.object);
+    }
+
+    if (event.type === "checkout.session.async_payment_failed") {
       const session = event.data.object;
-      const vendorId = session.metadata?.vendorId || session.client_reference_id;
-      if (vendorId && ObjectId.isValid(vendorId)) {
-        let subscription = null;
-        if (typeof session.subscription === "string") {
-          try {
-            subscription = await stripe.subscriptions.retrieve(session.subscription);
-          } catch {
-            subscription = null;
-          }
-        }
-        const expiresAt = periodEndOf(subscription);
-        const amount =
-          typeof session.amount_total === "number"
-            ? Math.round(session.amount_total) / 100
-            : PREMIUM_MONTHLY_PRICE;
-
-        // Idempotent: unique stripeSessionId upsert.
+      if (typeof session.id === "string") {
         await db.collection("transactions").updateOne(
-          { stripeSessionId: session.id },
-          {
-            $set: {
-              vendorId,
-              plan: "premium",
-              amount,
-              currency: (session.currency || "usd").toLowerCase(),
-              stripeSubscriptionId:
-                typeof session.subscription === "string"
-                  ? session.subscription
-                  : session.subscription?.id ?? null,
-              stripeCustomerId:
-                typeof session.customer === "string"
-                  ? session.customer
-                  : session.customer?.id ?? null,
-              status: "paid",
-              updatedAt: new Date(),
-            },
-            $setOnInsert: { createdAt: new Date() },
-          },
-          { upsert: true }
+          { stripeSessionId: session.id, status: { $ne: "cancelled" } },
+          { $set: { status: "failed", updatedAt: new Date() } }
         );
-
-        await setUserPlan(db, new ObjectId(vendorId), "premium", {
-          subscriptionExpiresAt: expiresAt,
-          stripeSubscriptionId:
-            typeof session.subscription === "string"
-              ? session.subscription
-              : session.subscription?.id ?? null,
-          stripeCustomerId:
-            typeof session.customer === "string"
-              ? session.customer
-              : session.customer?.id ?? null,
-        });
       }
     }
 
     if (event.type === "invoice.paid") {
       const invoice = event.data.object;
-      const subscriptionId =
-        typeof invoice.subscription === "string"
-          ? invoice.subscription
-          : invoice.subscription?.id;
+      const subscriptionId = subscriptionIdFromInvoice(invoice);
       if (subscriptionId) {
-        const vendorId = await resolveVendorId(db, {
-          id: subscriptionId,
-          metadata: invoice.subscription_details?.metadata || invoice.metadata || {},
-        });
+        const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+        const vendorId = await resolveVendorId(
+          db,
+          subscription,
+          metadataFromInvoice(invoice)
+        );
         if (vendorId) {
-          let expiresAt = null;
-          try {
-            const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-            expiresAt = periodEndOf(subscription);
-            if (ObjectId.isValid(vendorId)) {
-              await db.collection("user").updateOne(
-                { _id: new ObjectId(vendorId) },
-                {
-                  $set: {
-                    stripeSubscriptionId: subscriptionId,
-                    ...(expiresAt ? { subscriptionExpiresAt: expiresAt } : {}),
-                    updatedAt: new Date(),
-                  },
-                }
-              );
-            }
-          } catch {
-            // The webhook still marks the existing transaction below.
-          }
-          await db
-            .collection("transactions")
-            .updateMany(
-              { vendorId, stripeSubscriptionId: subscriptionId, status: "pending" },
+          const customerId =
+            idOf(subscription?.customer) || idOf(invoice?.customer);
+          if (subscriptionAllowsPremium(subscription)) {
+            await activateVendorPremium(
+              db,
+              vendorId,
+              subscription,
+              customerId
+            );
+            await db.collection("transactions").updateMany(
+              {
+                vendorId,
+                stripeSubscriptionId: subscriptionId,
+                status: { $ne: "cancelled" },
+              },
               { $set: { status: "paid", updatedAt: new Date() } }
             );
-          if (ObjectId.isValid(vendorId)) {
-            await setUserPlan(db, new ObjectId(vendorId), "premium", {});
+          } else if (INACTIVE_SUBSCRIPTION_STATUSES.has(subscription.status)) {
+            await downgradeVendor(db, vendorId);
           }
         }
       }
@@ -265,18 +330,20 @@ export async function stripeWebhook(req, res) {
 
     if (event.type === "invoice.payment_failed") {
       const invoice = event.data.object;
-      const subscriptionId =
-        typeof invoice.subscription === "string"
-          ? invoice.subscription
-          : invoice.subscription?.id;
+      const subscriptionId = subscriptionIdFromInvoice(invoice);
       if (subscriptionId) {
-        const vendorId = await resolveVendorId(db, {
-          id: subscriptionId,
-          metadata: invoice.subscription_details?.metadata || invoice.metadata || {},
-        });
+        const vendorId = await resolveVendorId(
+          db,
+          { id: subscriptionId },
+          metadataFromInvoice(invoice)
+        );
         if (vendorId) {
-          await db.collection("transactions").updateOne(
-            { stripeSubscriptionId: subscriptionId, vendorId },
+          await db.collection("transactions").updateMany(
+            {
+              vendorId,
+              stripeSubscriptionId: subscriptionId,
+              status: { $ne: "cancelled" },
+            },
             { $set: { status: "failed", updatedAt: new Date() } }
           );
         }
@@ -287,19 +354,15 @@ export async function stripeWebhook(req, res) {
       const subscription = event.data.object;
       const vendorId = await resolveVendorId(db, subscription);
       if (vendorId) {
-        const inactive = ["canceled", "unpaid", "incomplete_expired"].includes(
-          subscription.status
-        );
-        if (inactive) {
+        if (INACTIVE_SUBSCRIPTION_STATUSES.has(subscription.status)) {
           await downgradeVendor(db, vendorId);
-        } else {
-          const expiresAt = periodEndOf(subscription);
-          if (expiresAt && ObjectId.isValid(vendorId)) {
-            await db.collection("user").updateOne(
-              { _id: new ObjectId(vendorId) },
-              { $set: { subscriptionExpiresAt: expiresAt, updatedAt: new Date() } }
-            );
-          }
+        } else if (subscriptionAllowsPremium(subscription)) {
+          await activateVendorPremium(
+            db,
+            vendorId,
+            subscription,
+            idOf(subscription.customer)
+          );
         }
       }
     }

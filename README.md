@@ -31,7 +31,9 @@ Express + MongoDB REST API for **WedPlan**, a wedding planning marketplace conne
   - `POST /stripe/checkout` (vendor only) creates or reuses a Checkout Session for the $29/month Premium plan; blocks repeat checkout when already Premium.
   - Webhook at `POST /stripe/webhook` uses the raw body and verifies `STRIPE_WEBHOOK_SECRET`.
   - Idempotent transaction storage with unique `stripeSessionId`.
-  - Activates Premium only on verified webhook events (`checkout.session.completed`, `invoice.paid`), and downgrades on cancellation/expiration, enforcing the Free active-service limit.
+  - Activates Premium only on verified webhook events (`checkout.session.completed` / async payment success / `invoice.paid`), verifies the subscription is active before granting access, and downgrades on cancellation/expiration.
+  - Expired Premium plans are persisted as Free and reconciled on authenticated, public listing, and admin requests, enforcing the Free active-service limit.
+  - Handles both legacy and current Stripe invoice subscription fields (`invoice.subscription` and `invoice.parent.subscription_details.subscription`).
 - **Consistent JSON errors** with proper status codes and error codes.
 
 ## 🛠️ Technology Stack
@@ -165,6 +167,8 @@ Indexes are created on startup: unique sparse `transactions.stripeSessionId`, `s
 1. Create a recurring monthly Price for $29 in the Stripe Dashboard and set `STRIPE_PRICE_ID`.
 2. Add a webhook endpoint pointing to `<API_URL>/stripe/webhook` with events:
    - `checkout.session.completed`
+   - `checkout.session.async_payment_succeeded`
+   - `checkout.session.async_payment_failed`
    - `invoice.paid`
    - `invoice.payment_failed`
    - `customer.subscription.updated`

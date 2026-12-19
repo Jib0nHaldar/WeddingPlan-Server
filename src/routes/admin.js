@@ -4,10 +4,21 @@ import { ObjectId } from "mongodb";
 import { getDb } from "../db.js";
 import { HttpError, asyncHandler } from "../errors.js";
 import { verifyJWT, requireRole, userId } from "../middleware/auth.js";
+import {
+  FREE_ACTIVE_SERVICE_LIMIT,
+  countActiveServices,
+  reconcileExpiredVendorPlans,
+  resolveVendorPlan,
+} from "../plan.js";
 import { escapeRegex, objectId } from "../validation.js";
 
 const router = Router();
 router.use(verifyJWT, requireRole("admin"));
+router.use(asyncHandler(async (_req, _res, next) => {
+  const db = await getDb();
+  await reconcileExpiredVendorPlans(db);
+  next();
+}));
 
 router.get("/stats", asyncHandler(async (_req, res) => {
   const db = await getDb();
@@ -172,18 +183,46 @@ router.patch("/services/:id/status", asyncHandler(async (req, res) => {
 router.patch("/services/:id/active", asyncHandler(async (req, res) => {
   const active = Boolean(req.body?.isActive ?? req.body?.active);
   const db = await getDb();
-  const result = await db
+  const id = objectId(req.params.id, "service id");
+  const service = await db
     .collection("services")
-    .updateOne(
-      { _id: objectId(req.params.id, "service id"), status: "approved" },
-      { $set: { active, isActive: active, updatedAt: new Date() } }
-    );
-  if (!result.matchedCount) {
+    .findOne({ _id: id, status: "approved" });
+  if (!service) {
     throw new HttpError(
       409,
       "Only approved services can be activated or deactivated.",
       "INVALID_OPERATION"
     );
+  }
+
+  const currentlyActive = service.active !== false && service.isActive !== false;
+  if (active && !currentlyActive) {
+    const vendorId = String(service.vendorId ?? "");
+    const vendor = ObjectId.isValid(vendorId)
+      ? await db.collection("user").findOne({
+          $or: [{ _id: new ObjectId(vendorId) }, { _id: vendorId }],
+        })
+      : await db.collection("user").findOne({ _id: vendorId });
+    if (resolveVendorPlan(vendor) === "free") {
+      const activeCount = await countActiveServices(db, service.vendorId);
+      if (activeCount >= FREE_ACTIVE_SERVICE_LIMIT) {
+        throw new HttpError(
+          403,
+          `The vendor's Free Plan allows up to ${FREE_ACTIVE_SERVICE_LIMIT} active services. Deactivate another service or upgrade them to Premium first.`,
+          "PLAN_LIMIT_EXCEEDED"
+        );
+      }
+    }
+  }
+
+  const result = await db
+    .collection("services")
+    .updateOne(
+      { _id: id, status: "approved" },
+      { $set: { active, isActive: active, updatedAt: new Date() } }
+    );
+  if (!result.matchedCount) {
+    throw new HttpError(404, "Service was not found.", "NOT_FOUND");
   }
   res.json({ ok: true, active });
 }));

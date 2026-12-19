@@ -12,14 +12,36 @@ function getMongoUri() {
   return `mongodb+srv://${user}:${password}@ac-s9czkmo-shard-00.fpfogru.mongodb.net/?retryWrites=true&w=majority`;
 }
 
+function isClientReusable(activeClient) {
+  if (!activeClient) return false;
+  if (activeClient.s?.hasBeenClosed) return false;
+  const topologyState = activeClient.topology?.s?.state;
+  return topologyState !== "closed" && topologyState !== "closing";
+}
+
 export async function getClient() {
-  if (!connectionPromise) {
-    client = new MongoClient(getMongoUri(), { serverSelectionTimeoutMS: 10000 });
-    connectionPromise = client.connect();
+  if (client && !isClientReusable(client)) {
+    client = undefined;
+    connectionPromise = undefined;
   }
 
+  if (!connectionPromise) {
+    const nextClient = new MongoClient(getMongoUri(), {
+      serverSelectionTimeoutMS: 10000,
+    });
+    client = nextClient;
+    connectionPromise = nextClient.connect().catch((error) => {
+      if (client === nextClient) {
+        client = undefined;
+        connectionPromise = undefined;
+      }
+      throw error;
+    });
+  }
+
+  const activeClient = client;
   await connectionPromise;
-  return client;
+  return activeClient;
 }
 
 export async function getDb() {

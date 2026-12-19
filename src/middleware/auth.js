@@ -3,7 +3,7 @@ import { ObjectId } from "mongodb";
 
 import { HttpError } from "../errors.js";
 import { getDb } from "../db.js";
-import { isUserBlockedDocument } from "../plan.js";
+import { isUserBlockedDocument, reconcileVendorPlan } from "../plan.js";
 
 const authUrl = (
   process.env.AUTH_URL ||
@@ -35,7 +35,6 @@ export async function verifyJWT(req, _res, next) {
   try {
     const header = req.headers.authorization || "";
     const [scheme, token] = header.split(" ");
-    console.log("JWT token:", token);
     if (scheme !== "Bearer" || !token) {
       throw new HttpError(401, "Authentication token is required.", "UNAUTHORIZED");
     }
@@ -65,6 +64,7 @@ export async function verifyJWT(req, _res, next) {
       throw new HttpError(403, "This account is blocked.", "ACCOUNT_BLOCKED");
     }
 
+    await reconcileVendorPlan(db, user);
     req.user = user;
     next();
   } catch (error) {

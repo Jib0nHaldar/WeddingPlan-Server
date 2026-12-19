@@ -7,6 +7,7 @@ import { verifyJWT, requireRole, userId } from "../middleware/auth.js";
 import {
   FREE_ACTIVE_SERVICE_LIMIT,
   countActiveServices,
+  reconcileExpiredVendorPlans,
   resolveVendorPlan,
 } from "../plan.js";
 import {
@@ -134,6 +135,7 @@ function publicSearchFilter(req) {
 
 router.get("/", asyncHandler(async (req, res) => {
   const db = await getDb();
+  await reconcileExpiredVendorPlans(db);
   const sort =
     req.query.sort === "price_desc"
       ? { price: -1 }
@@ -172,6 +174,7 @@ router.get("/mine/:id", verifyJWT, requireRole("vendor"), asyncHandler(async (re
 
 router.get("/:id", asyncHandler(async (req, res) => {
   const db = await getDb();
+  await reconcileExpiredVendorPlans(db);
   const service = await db.collection("services").findOne({
     _id: objectId(req.params.id, "service id"),
     ...publicFilter(),
